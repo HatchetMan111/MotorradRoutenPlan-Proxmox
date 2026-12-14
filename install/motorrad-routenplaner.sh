@@ -32,6 +32,37 @@ TMPFILES=()
 log(){ printf '%s %s\n' "[$(date +%H:%M:%S)]" "$*"; }
 msg_ok(){ log "✔ $*"; }
 msg_err(){ log "✖ $*" >&2; }
+# Erfolgs-Box am Schluss: links gerahmt statt rechter Buendchen-Padding –
+# so bricht nichts bei Umlauten/schmalem Terminal auseinander und die Box
+# bleibt beim Kopieren (URLs/Befehle) sauber. Farben nur auf echtem TTY
+# und nur ohne NO_COLOR/TERM=dumb (tee install.log bleibt ANSI-frei).
+print_success(){
+  local green='' bold='' cyan='' yellow='' reset=''
+  if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != "dumb" ]]; then
+    green=$'\033[1;32m'; bold=$'\033[1m'; cyan=$'\033[1;36m'; yellow=$'\033[1;33m'; reset=$'\033[0m'
+  fi
+  local rule='────────────────────────────────────────────────────────────────────'
+  local border="${green}│${reset}"
+  printf '\n'
+  printf '  %s┌%s%s\n' "$green" "$rule" "$reset"
+  printf '  %s  %s✔  Motorrad-Routenplaner läuft!%s\n' "$border" "$green$bold" "$reset"
+  printf '  %s     CT %s (%s) · IP %s · App-Ref %s\n' "$border" "$CTID" "$CT_HOSTNAME" "$IP" "$APP_REF"
+  printf '  %s\n' "$border"
+  printf '  %s  %sZUGRIFF%s\n' "$border" "$bold" "$reset"
+  printf '  %s    Desktop   %shttp://%s:%s%s\n' "$border" "$cyan" "$IP" "$APP_PORT" "$reset"
+  printf '  %s    Handy     %shttps://%s:%s/%s   (GPS)\n' "$border" "$cyan" "$IP" "$HTTPS_PORT" "$reset"
+  printf '  %s              → Zertifikatswarnung bestätigen, dann ist GPS aktiv\n' "$border"
+  printf '  %s\n' "$border"
+  printf '  %s  %sVERWALTUNG%s\n' "$border" "$bold" "$reset"
+  printf '  %s    Update      dieses Script erneut ausführen (idempotent)\n' "$border"
+  printf '  %s    Zertifikat  pct exec %s -- cat /etc/caddy/motorrad.crt   (Handy-Import)\n' "$border" "$CTID"
+  printf '  %s    Deinstall   pct stop %s && pct destroy %s\n' "$border" "$CTID" "$CTID"
+  printf '  %s\n' "$border"
+  printf '  %s  %s⚠  Keine Authentifizierung – nur im vertrauten LAN betreiben.%s\n' "$border" "$yellow" "$reset"
+  printf '  %s     Direktport %s umgeht HTTPS (dort kein GPS im Browser).\n' "$border" "$APP_PORT"
+  printf '  %s└%s%s\n' "$green" "$rule" "$reset"
+  printf '\n'
+}
 die(){ local rc="${2:-$?}" loc=""; [[ $rc -ne 0 ]] || rc=1; loc="$(caller 0 2>/dev/null || true)"; msg_err "$1"; msg_err "Abbruch bei ${loc:-<unbekannt>} (Exit-Code $rc) – Diagnose: bash -x install/motorrad-routenplaner.sh 2>&1 | tee install.log (darin CONTACT_EMAIL anonymisieren, bevor du das Log teilst)"; exit 1; }
 dump_diagnostics(){
   [[ -n "${CTID:-}" ]] || return 0
@@ -299,7 +330,7 @@ setup_app_in_ct(){
   [[ "$CONTACT_EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]] || die "CONTACT_EMAIL='$CONTACT_EMAIL' ist keine gueltige E-Mail-Adresse."
   pct exec "$CTID" -- bash -es <<EOF
 set -euo pipefail
-export DEBIAN_FRONTEND=noninteractive
+export DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8
 apt-get update && apt-get install -y git curl ca-certificates iproute2
 if ! command -v node >/dev/null || ! node -v | grep -q "v22"; then
   curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
@@ -352,6 +383,7 @@ setup_services(){
   # Caddy-Installation: Cloudsmith liefert 402 (Heartbleed der Paketquelle ist tot),
   # daher Distro-Paket bevorzugen, GitHub-Release als Fallback.
   pct exec "$CTID" -- env CADDY_VER=2.11.7 bash -es <<'CTYEOF'
+export LANG=C.UTF-8 LC_ALL=C.UTF-8
 rm -f /etc/apt/sources.list.d/caddy-stable.list /etc/apt/sources.list.d/caddy-testing.list
 apt-get update
 if apt-cache show caddy 2>/dev/null | grep -q '^Package: caddy'; then
@@ -387,10 +419,16 @@ CTYEOF
   # Caddy läuft als User caddy (Debian-Unit) – Key/Cert müssen ihm gehören,
   # sonst startet der Service nicht (nur validate läuft als root und passiert).
   pct exec "$CTID" -- env CT_IP="$IP" bash -es <<'CERTEOF'
+export LANG=C.UTF-8 LC_ALL=C.UTF-8
 apt-get install -y openssl
 id -u caddy >/dev/null 2>&1 || useradd --system --home /var/lib/caddy --shell /usr/sbin/nologin caddy
 if ! openssl x509 -in /etc/caddy/motorrad.crt -noout -text 2>/dev/null | grep -Eq "IP Address:${CT_IP}([^0-9.]|$)"; then
-  openssl req -x509 -nodes -days 3650 -newkey rsa:2048 -keyout /etc/caddy/motorrad.key -out /etc/caddy/motorrad.crt -subj '/CN=motorrad-routenplaner' -addext "subjectAltName=IP:${CT_IP},IP:127.0.0.1,DNS:motorrad-routenplaner"
+  # openssl-Punktfolge (.+...+) beim Schluessel-Erzeugen ins Logfile lenken,
+  # statt die Erfolgsmeldung zu begraben – Fehlerfall zeigt ihn trotzdem.
+  if ! openssl req -x509 -nodes -days 3650 -newkey rsa:2048 -keyout /etc/caddy/motorrad.key -out /etc/caddy/motorrad.crt -subj '/CN=motorrad-routenplaner' -addext "subjectAltName=IP:${CT_IP},IP:127.0.0.1,DNS:motorrad-routenplaner" 2>/tmp/openssl-req.log; then
+    cat /tmp/openssl-req.log; exit 1
+  fi
+  rm -f /tmp/openssl-req.log
   echo "TLS-Zertifikat (10J, SANs ${CT_IP}/127.0.0.1) erzeugt"
 else
   echo "TLS-Zertifikat passt zur IP ${CT_IP}"
@@ -411,10 +449,17 @@ FWEOF
   # caddy-Binary ggf. gegen die Admin-API des alten Prozesses – Restart umgeht
   # das robust, danach Poll auf active statt festem sleep.
   pct exec "$CTID" -- bash -es <<'SVCEOF'
+export LANG=C.UTF-8 LC_ALL=C.UTF-8
 systemctl daemon-reload
 systemctl enable --now motorrad-routenplaner
 systemctl enable caddy
-caddy validate --config /etc/caddy/Caddyfile
+# validate-Ausgabe (8 INFO/WARN-Zeilen) nur im Fehlerfall zeigen – sonst
+# beerdigt sie die eigentliche Erfolgsmeldung am Ende des Laufs.
+if ! caddy validate --config /etc/caddy/Caddyfile >/tmp/caddy-validate.log 2>&1; then
+  echo "Caddy-Konfiguration ungültig:"; cat /tmp/caddy-validate.log; exit 1
+fi
+rm -f /tmp/caddy-validate.log
+echo "Caddy-Konfiguration gültig"
 systemctl restart caddy
 SVCEOF
   wait_until "Services caddy+motorrad-routenplaner" 60 _services_active || die "Services nach Start nicht 'active' – Diagnose: pct exec $CTID -- systemctl status caddy motorrad-routenplaner"
@@ -439,13 +484,8 @@ verify_and_print(){
     dump_diagnostics
     die "App nicht ueber CT-IP $IP:$APP_PORT erreichbar – Bind nicht auf 0.0.0.0? (Upstream-Listen-Host geprueft, siehe Build-Log)"
   fi
-  msg_ok "Motorrad-Routenplaner läuft in CT $CTID ($IP)"
-  echo "  Desktop: http://$IP:${APP_PORT}"
-  echo "  Handy (GPS): https://$IP:${HTTPS_PORT}/  (Zertifikatswarnung bestätigen, dann GPS aktiv)"
-  echo "  Update: dieses Script erneut ausfuehren (App-Ref $APP_REF, idempotent)"
-  echo "  Zertifikat-Import (Handy): pct exec $CTID -- cat /etc/caddy/motorrad.crt"
-  echo "  Deinstall: pct stop $CTID && pct destroy $CTID"
-  echo "  Hinweis: keine Authentifizierung – nur im vertrauten LAN betreiben; Direktport $APP_PORT umgeht HTTPS."
+  msg_ok "Services laufen, Health-Checks grün"
+  print_success
 }
 ensure_storage
 create_or_reuse_ct
