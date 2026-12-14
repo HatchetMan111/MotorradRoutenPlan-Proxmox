@@ -200,6 +200,18 @@ fetch_to_tmp(){
     wget -q --timeout=30 --tries=3 -O "$dest" "$RAW_BASE/$src" || { local code=$?; die "Download fehlgeschlagen (Exit $code): $RAW_BASE/$src"; }
   fi
 }
+ensure_ct_features(){
+  # Debian-13/systemd auf PVE9 (v.a. ARM): keyctl noetig, damit die CT ueberhaupt spawnt
+  # (Feldbefund ProxSmartHome); nesting noetig, damit systemd DynamicUser-Namespaces
+  # (userns_create) nicht von AppArmor denied werden. Vorhandene Features bleiben erhalten.
+  local existing="" merged="" kept=""
+  existing="$(pct config "$CTID" 2>/dev/null | awk '/^features:/ {print $2}')"
+  if [[ ",$existing," == *",nesting=1,"* && ",$existing," == *",keyctl=1,"* ]]; then return 0; fi
+  kept="$(printf '%s' "$existing" | sed -E 's/(^|,)(nesting|keyctl)=[^,]+//g; s/,,+/ ,/g; s/^,//; s/,$//; s/ ,/,/g')"
+  merged="${kept:+$kept,}nesting=1,keyctl=1"
+  pct set "$CTID" --features "$merged" || die "CT-Features '$merged' liessen sich nicht setzen ('pct set $CTID --features $merged' manuell pruefen)."
+  log "CT-Features ergaenzt: $merged"
+}
 create_or_reuse_ct(){
   if pct status "$CTID" >/dev/null 2>&1; then
     local existing_hostname=""
@@ -213,14 +225,16 @@ create_or_reuse_ct(){
     pct create "$CTID" "${TEMPLATE_STORE}:vztmpl/${TEMPLATE}" \
       --hostname "$CT_HOSTNAME" --cores "$CORES" --memory "$MEMORY_MB" \
       --rootfs "${STORAGE}:${DISK_GB}" --net0 "name=eth0,bridge=${BRIDGE},ip=dhcp" \
-      --unprivileged 1 --onboot 1
+      --features nesting=1,keyctl=1 --unprivileged 1 --onboot 1
     msg_ok "CT $CTID erstellt ($CT_HOSTNAME, ${CORES}vCPU/${MEMORY_MB}MB/${DISK_GB}GB)"
   fi
+  ensure_ct_features
   if pct status "$CTID" 2>/dev/null | grep -q "status: running"; then
     log "CT $CTID laeuft bereits"
   else
-    if ! pct start "$CTID"; then
-      local start_rc=$?
+    local start_rc=0
+    pct start "$CTID" || start_rc=$?
+    if [[ $start_rc -ne 0 ]]; then
       msg_err "CT $CTID liess sich nicht starten (pct start Exit-Code $start_rc) – Host-Diagnose (bounded, fuer Support/Forum mitposten):"
       log "--- pct config $CTID ---"; pct config "$CTID" 2>&1 | head -n 40 || true
       log "--- pct list (laufen andere CTs?) ---"; pct list 2>&1 | head -n 30 || true
