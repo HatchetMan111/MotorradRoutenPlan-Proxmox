@@ -111,6 +111,21 @@ resolve_ctid
 log "CTID=$CTID CT_HOSTNAME=$CT_HOSTNAME"
 ensure_template(){
   pveam update >/dev/null
+  # Host-Architektur hart filtern: der PVE9-Katalog listet amd64 UND arm64;
+  # ein Template mit falscher Architektur erzeugt eine CT, deren /sbin/init
+  # der Kernel nicht ausfuehren kann (Feldbefund: "Exec format error" beim Spawn).
+  local host_arch=""
+  case "$(uname -m)" in
+    x86_64) host_arch="amd64" ;;
+    aarch64|arm64) host_arch="arm64" ;;
+    *) host_arch="$(uname -m)" ;;
+  esac
+  if [[ -n "$TEMPLATE" ]]; then
+    case "$TEMPLATE" in
+      *_amd64.*) [[ "$host_arch" == "amd64" ]] || die "TEMPLATE='$TEMPLATE' ist amd64, dieser Host ist $host_arch – falsche Architektur (CT wuerde mit 'Exec format error' beim Start sterben).";;
+      *_arm64.*) [[ "$host_arch" == "arm64" ]] || die "TEMPLATE='$TEMPLATE' ist arm64, dieser Host ist $host_arch – falsche Architektur (CT wuerde mit 'Exec format error' beim Start sterben).";;
+    esac
+  fi
   if [[ -n "$TEMPLATE" ]] && pveam list "$TEMPLATE_STORE" 2>/dev/null | grep -qF -- "$TEMPLATE"; then
     msg_ok "Template bereit ($TEMPLATE_STORE:$TEMPLATE)"
     return 0
@@ -127,9 +142,9 @@ ensure_template(){
       8) template_prefix="debian-12-standard" ;;
       *) template_prefix="debian-standard" ;;
     esac
-    log "Suche aktuelles $template_prefix Template (pveam available --section system)"
-    TEMPLATE="$(pveam available --section system 2>/dev/null | grep "$template_prefix" | tail -1 | awk '{print $2}' || true)"
-    [[ -n "$TEMPLATE" ]] || die "Kein $template_prefix Template im 'pveam available'-Katalog gefunden. Hinweis: TEMPLATE=<name> TEMPLATE_STORE=<store> setzen."
+    log "Suche aktuelles $template_prefix Template fuer $host_arch (pveam available --section system)"
+    TEMPLATE="$(pveam available --section system 2>/dev/null | grep "$template_prefix" | grep -E "_${host_arch}\." | tail -1 | awk '{print $2}' || true)"
+    [[ -n "$TEMPLATE" ]] || die "Kein $template_prefix Template fuer Architektur $host_arch im Katalog gefunden ('pveam available --section system' pruefen oder TEMPLATE=<name> TEMPLATE_STORE=<store> setzen)."
     log "Template gewählt: $TEMPLATE"
   else
     log "Template $TEMPLATE noch nicht lokal vorhanden – versuche Download direkt"
