@@ -27,11 +27,12 @@ BROUTER_URL="${BROUTER_URL:-https://brouter.de/brouter}"
 CONTACT_EMAIL="${CONTACT_EMAIL:-}"
 RAW_BASE="https://raw.githubusercontent.com/${INSTALL_REPO}/${INSTALL_REF}/install"
 DIAG_ARMED=0
+CTID_EXPLICIT=0
 TMPFILES=()
 log(){ printf '%s %s\n' "[$(date +%H:%M:%S)]" "$*"; }
 msg_ok(){ log "✔ $*"; }
 msg_err(){ log "✖ $*" >&2; }
-die(){ local rc="${2:-$?}" loc=""; loc="$(caller 0 2>/dev/null || true)"; msg_err "$1"; msg_err "Abbruch bei ${loc:-<unbekannt>} (Exit-Code $rc) – Diagnose: bash -x install/motorrad-routenplaner.sh 2>&1 | tee install.log (darin CONTACT_EMAIL anonymisieren, bevor du das Log teilst)"; exit 1; }
+die(){ local rc="${2:-$?}" loc=""; [[ $rc -ne 0 ]] || rc=1; loc="$(caller 0 2>/dev/null || true)"; msg_err "$1"; msg_err "Abbruch bei ${loc:-<unbekannt>} (Exit-Code $rc) – Diagnose: bash -x install/motorrad-routenplaner.sh 2>&1 | tee install.log (darin CONTACT_EMAIL anonymisieren, bevor du das Log teilst)"; exit 1; }
 dump_diagnostics(){
   [[ -n "${CTID:-}" ]] || return 0
   pct status "$CTID" >/dev/null 2>&1 || return 0
@@ -93,6 +94,7 @@ find_ctid_by_hostname(){
 }
 resolve_ctid(){
   if [[ -n "$CTID" ]]; then
+    CTID_EXPLICIT=1
     log "CTID=$CTID explizit gesetzt (Override gewinnt)"
   else
     local found=""
@@ -228,14 +230,29 @@ ensure_ct_features(){
   log "CT-Features ergaenzt: $merged"
 }
 create_or_reuse_ct(){
-  if pct status "$CTID" >/dev/null 2>&1; then
-    local existing_hostname=""
-    existing_hostname="$(pct config "$CTID" 2>/dev/null | awk '/^hostname:/ {print $2}')"
-    if [[ "$existing_hostname" != "$CT_HOSTNAME" && "${FORCE_REUSE:-0}" != "1" ]]; then
-      die "CTID $CTID gehoert zu Hostname '${existing_hostname:-<keiner>}' statt '$CT_HOSTNAME' – anderes CTID waehlen oder FORCE_REUSE=1 gezielt setzen."
+  local existing_hostname="" ct_exists=0 attempts=0
+  while :; do
+    if pct status "$CTID" >/dev/null 2>&1; then
+      existing_hostname="$(pct config "$CTID" 2>/dev/null | awk '/^hostname:/ {print $2}')"
+      if [[ "$existing_hostname" == "$CT_HOSTNAME" || "${FORCE_REUSE:-0}" == "1" ]]; then
+        msg_ok "CT $CTID existiert – Re-Use (Update-Pfad)"
+        ct_exists=1
+        break
+      fi
+      # Belegte ID: bei explizit gesetzter CTID hart abbrechen (Fund-1-Guard),
+      # bei automatisch aufgeloester ID einfach eine neue freie ID ziehen (Race zwischen nextid und create).
+      if [[ $CTID_EXPLICIT -eq 1 || $attempts -ge 5 ]]; then
+        die "CTID $CTID gehoert zu Hostname '${existing_hostname:-<keiner>}' statt '$CT_HOSTNAME' – anderes CTID waehlen oder FORCE_REUSE=1 gezielt setzen."
+      fi
+      attempts=$((attempts+1))
+      log "CTID $CTID inzwischen belegt (Hostname '${existing_hostname:-<keiner>}') – waehle neue freie ID (Versuch $attempts/5)"
+      CTID="$(pvesh get /cluster/nextid)"
+      log "Neue CTID=$CTID (Re-Resolve)"
+      continue
     fi
-    msg_ok "CT $CTID existiert – Re-Use (Update-Pfad)"
-  else
+    break
+  done
+  if [[ $ct_exists -eq 0 ]]; then
     ensure_template
     pct create "$CTID" "${TEMPLATE_STORE}:vztmpl/${TEMPLATE}" \
       --hostname "$CT_HOSTNAME" --cores "$CORES" --memory "$MEMORY_MB" \
