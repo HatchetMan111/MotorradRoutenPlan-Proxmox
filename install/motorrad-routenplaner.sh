@@ -242,8 +242,10 @@ create_or_reuse_ct(){
       log "--- dmesg (ungefiltertes Tail + apparmor/lxc/audit/oom/cgroup) ---"
       dmesg 2>/dev/null | grep -iE 'apparmor|lxc|audit|oom|cgroup' | tail -n 20 || true
       dmesg 2>/dev/null | tail -n 25 || true
-      log "--- lxc.log der CT (exakte Spawn-Fehlerzeile) ---"
-      tail -n 80 "/var/log/lxc/$CTID/lxc.log" 2>/dev/null || echo "(keine /var/log/lxc/$CTID/lxc.log gefunden)"
+      log "--- pct start --debug (exakte LXC-Spawn-Fehlerzeile; PVE-Doku 11.9.2) ---"
+      pct start "$CTID" --debug 2>&1 | tail -n 80 || true
+      log "--- lxc.log der CT (falls vorhanden) ---"
+      tail -n 80 "/var/log/lxc/$CTID/lxc.log" 2>/dev/null || echo "(keine /var/log/lxc/$CTID/lxc.log – PVE schreibt sie nur mit --debug)"
       die "CT $CTID liess sich nicht starten (siehe Host-Diagnose oben – haeufig cgroup/AppArmor/keyctl des Host-Kernels, v.a. auf ARM). Re-Run nach Host-Fix uebernimmt dieselbe CT." "$start_rc"
     fi
   fi
