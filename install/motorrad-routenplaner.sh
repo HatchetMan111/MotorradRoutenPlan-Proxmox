@@ -139,6 +139,13 @@ resolve_ctid(){
     fi
   fi
 }
+# Doppellaeufe sperren: zwei Installer parallel (z.B. Terminal + SSH) zerlegen
+# sich gegenseitig die node_modules, weil beide npm ci auf denselben Checkout
+# loslassen. Lock liegt auf FD 9 und wird mit dem Prozess freigegeben.
+if command -v flock >/dev/null 2>&1; then
+  exec 9>/var/lock/motorrad-routenplaner.lock 2>/dev/null || exec 9>/tmp/motorrad-routenplaner.lock
+  flock -n 9 || die "Installer laeuft bereits (Lock gehalten) – erst den anderen Lauf abwarten oder abbrechen, keine zwei Updates parallel."
+fi
 require_root; require_pve; validate_inputs
 resolve_ctid
 log "CTID=$CTID CT_HOSTNAME=$CT_HOSTNAME"
@@ -339,6 +346,9 @@ fi
 id -u motorrad >/dev/null 2>&1 || useradd --system --home /opt/motorrad-routenplaner --shell /usr/sbin/nologin motorrad
 if [[ -d /opt/motorrad-routenplaner/.git ]]; then
   if [[ -n "$(git -C /opt/motorrad-routenplaner status --porcelain)" ]]; then echo "LOKALE AENDERUNGEN im CT-Checkout (/opt/motorrad-routenplaner) – Update abgebrochen, erst sichern/zuruecksetzen."; git -C /opt/motorrad-routenplaner status --short; exit 1; fi
+  # Remote-URL aus REPO setzen: die beim ersten Clone eingetragene URL (Upstream)
+  # wuerde einen REPO-Override beim Update sonst ignorieren (Fork/App-Ref nie geholt).
+  git -C /opt/motorrad-routenplaner remote set-url origin "https://github.com/$REPO.git"
   git -C /opt/motorrad-routenplaner fetch --depth 1 origin "$APP_REF" && git -C /opt/motorrad-routenplaner checkout FETCH_HEAD
 else git clone --depth 1 --branch "$APP_REF" "https://github.com/$REPO.git" /opt/motorrad-routenplaner; fi
 # Platte ist knapp (8-GB-CTs liefen voll: npm-Cache + apt-Archive): aufräumen, Stand loggen.
