@@ -31,7 +31,7 @@ TMPFILES=()
 log(){ printf '%s %s\n' "[$(date +%H:%M:%S)]" "$*"; }
 msg_ok(){ log "✔ $*"; }
 msg_err(){ log "✖ $*" >&2; }
-die(){ local rc=$? loc=""; loc="$(caller 0 2>/dev/null || true)"; msg_err "$*"; msg_err "Abbruch bei ${loc:-<unbekannt>} (Exit-Code $rc) – Diagnose: bash -x install/motorrad-routenplaner.sh 2>&1 | tee install.log (darin CONTACT_EMAIL anonymisieren, bevor du das Log teilst)"; exit 1; }
+die(){ local rc="${2:-$?}" loc=""; loc="$(caller 0 2>/dev/null || true)"; msg_err "$1"; msg_err "Abbruch bei ${loc:-<unbekannt>} (Exit-Code $rc) – Diagnose: bash -x install/motorrad-routenplaner.sh 2>&1 | tee install.log (darin CONTACT_EMAIL anonymisieren, bevor du das Log teilst)"; exit 1; }
 dump_diagnostics(){
   [[ -n "${CTID:-}" ]] || return 0
   pct status "$CTID" >/dev/null 2>&1 || return 0
@@ -220,11 +220,15 @@ create_or_reuse_ct(){
     log "CT $CTID laeuft bereits"
   else
     if ! pct start "$CTID"; then
-      msg_err "CT $CTID liess sich nicht starten – Host-Diagnose (bounded, fuer Support/Forum mitposten):"
+      local start_rc=$?
+      msg_err "CT $CTID liess sich nicht starten (pct start Exit-Code $start_rc) – Host-Diagnose (bounded, fuer Support/Forum mitposten):"
       log "--- pct config $CTID ---"; pct config "$CTID" 2>&1 | head -n 40 || true
+      log "--- pct list (laufen andere CTs?) ---"; pct list 2>&1 | head -n 30 || true
       log "--- journalctl -u pve-guests ---"; journalctl -u pve-guests -n 40 --no-pager 2>/dev/null | tail -n 40 || true
-      log "--- dmesg (apparmor/lxc/audit) ---"; dmesg 2>/dev/null | grep -iE 'apparmor|lxc|audit' | tail -n 20 || true
-      die "CT $CTID liess sich nicht starten (siehe Host-Diagnose oben – haeufig cgroup/AppArmor/keyctl des Host-Kernels, v.a. auf ARM). Re-Run nach Host-Fix uebernimmt dieselbe CT."
+      log "--- dmesg (ungefiltertes Tail + apparmor/lxc/audit/oom/cgroup) ---"
+      dmesg 2>/dev/null | grep -iE 'apparmor|lxc|audit|oom|cgroup' | tail -n 20 || true
+      dmesg 2>/dev/null | tail -n 25 || true
+      die "CT $CTID liess sich nicht starten (siehe Host-Diagnose oben – haeufig cgroup/AppArmor/keyctl des Host-Kernels, v.a. auf ARM). Re-Run nach Host-Fix uebernimmt dieselbe CT." "$start_rc"
     fi
   fi
   IP="$(wait_for_ip)"
