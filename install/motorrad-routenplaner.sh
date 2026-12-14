@@ -48,6 +48,27 @@ on_err(){
 trap on_err ERR
 require_root(){ [[ ${EUID:-$(id -u)} -eq 0 ]] || die "Als root auf dem Proxmox-Host ausführen."; }
 require_pve(){ command -v pct >/dev/null && command -v pveam >/dev/null || die "pct/pveam nicht gefunden – auf Proxmox-Host ausführen."; }
+validate_int_range(){
+  local name="$1" value="$2" min="$3" max="$4"
+  [[ "$value" =~ ^[0-9]+$ ]] || die "$name='$value' ist keine ganze Zahl (Env-Override pruefen)."
+  (( 10#$value >= min && 10#$value <= max )) || die "$name=$value ausserhalb des gueltigen Bereichs $min..$max."
+}
+validate_inputs(){
+  [[ "$CT_HOSTNAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || die "CT_HOSTNAME='$CT_HOSTNAME' ist kein gueltiger Hostname."
+  [[ -z "$CTID" ]] || validate_int_range CTID "$CTID" 100 999999
+  validate_int_range CORES "$CORES" 1 64
+  validate_int_range MEMORY_MB "$MEMORY_MB" 512 262144
+  validate_int_range DISK_GB "$DISK_GB" 8 1024
+  validate_int_range APP_PORT "$APP_PORT" 1 65535
+  validate_int_range HTTPS_PORT "$HTTPS_PORT" 1 65535
+  [[ "$APP_PORT" != "$HTTPS_PORT" ]] || die "APP_PORT und HTTPS_PORT duerfen nicht identisch sein (beide '$APP_PORT')."
+  [[ "$BRIDGE" =~ ^[A-Za-z0-9_.-]+$ ]] || die "BRIDGE='$BRIDGE' ist kein gueltiger Bridge-Name."
+  ip link show "$BRIDGE" type bridge >/dev/null 2>&1 || die "Bridge '$BRIDGE' existiert auf diesem Host nicht ('ip link show type bridge' pruefen oder BRIDGE=<name> setzen)."
+  if [[ -n "$CONTACT_EMAIL" ]]; then
+    [[ "$CONTACT_EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]] || die "CONTACT_EMAIL='$CONTACT_EMAIL' ist keine gueltige E-Mail-Adresse."
+    [[ "${CONTACT_EMAIL,,}" != *example.com* ]] || die "CONTACT_EMAIL darf kein example.com enthalten (Nominatim blockt 403)."
+  fi
+}
 find_ctid_by_hostname(){
   local hn="$1" id h
   for id in $(pct list 2>/dev/null | tail -n +2 | awk '{print $1}'); do
@@ -71,25 +92,33 @@ resolve_ctid(){
     fi
   fi
 }
-require_root; require_pve
+require_root; require_pve; validate_inputs
 resolve_ctid
 log "CTID=$CTID CT_HOSTNAME=$CT_HOSTNAME"
 ensure_template(){
   pveam update >/dev/null
-  if [[ -n "$TEMPLATE" ]] && pveam list "$TEMPLATE_STORE" 2>/dev/null | grep -q "$TEMPLATE"; then
+  if [[ -n "$TEMPLATE" ]] && pveam list "$TEMPLATE_STORE" 2>/dev/null | grep -qF -- "$TEMPLATE"; then
     msg_ok "Template bereit ($TEMPLATE_STORE:$TEMPLATE)"
     return 0
   fi
-  log "Suche aktuelles debian-12-standard Template (pveam available --section system)"
-  local fallback=""
-  fallback="$(pveam available --section system 2>/dev/null | grep "debian-12-standard" | tail -1 | awk '{print $2}')"
-  if [[ -n "$fallback" ]]; then
-    TEMPLATE="$fallback"
+  if [[ -z "$TEMPLATE" ]]; then
+    # Template-Name folgt der PVE-Version (PVE 9 -> debian-13, PVE 8 -> debian-12);
+    # SOURCE: PVE-Admin-Guide, Tabelle "Proxmox VE Version / Debian Version"
+    # (https://pve.proxmox.com/pve-docs/pve-admin-guide.html). Explizit gesetztes
+    # TEMPLATE wird nie durch einen Fallback ueberschrieben.
+    local pve_major="" template_prefix=""
+    pve_major="$(pveversion 2>/dev/null | sed -n 's/.*pve-manager\/\([0-9][0-9]*\).*/\1/p' || true)"
+    case "$pve_major" in
+      9) template_prefix="debian-13-standard" ;;
+      8) template_prefix="debian-12-standard" ;;
+      *) template_prefix="debian-standard" ;;
+    esac
+    log "Suche aktuelles $template_prefix Template (pveam available --section system)"
+    TEMPLATE="$(pveam available --section system 2>/dev/null | grep "$template_prefix" | tail -1 | awk '{print $2}' || true)"
+    [[ -n "$TEMPLATE" ]] || die "Kein $template_prefix Template im 'pveam available'-Katalog gefunden. Hinweis: TEMPLATE=<name> TEMPLATE_STORE=<store> setzen."
     log "Template gewählt: $TEMPLATE"
-  elif [[ -z "$TEMPLATE" ]]; then
-    die "Kein debian-12-standard Template gefunden. Hinweis: TEMPLATE=<name> TEMPLATE_STORE=<store> setzen."
   else
-    log "Kein neueres Template gefunden – versuche $TEMPLATE direkt"
+    log "Template $TEMPLATE noch nicht lokal vorhanden – versuche Download direkt"
   fi
   pveam download "$TEMPLATE_STORE" "$TEMPLATE" || die "Template-Download fehlgeschlagen. Hinweis: TEMPLATE=<name> TEMPLATE_STORE=<store> setzen (z.B. TEMPLATE=$TEMPLATE TEMPLATE_STORE=$TEMPLATE_STORE)"
   msg_ok "Template bereit ($TEMPLATE_STORE:$TEMPLATE)"
@@ -135,6 +164,11 @@ fetch_to_tmp(){
 }
 create_or_reuse_ct(){
   if pct status "$CTID" >/dev/null 2>&1; then
+    local existing_hostname=""
+    existing_hostname="$(pct config "$CTID" 2>/dev/null | awk '/^hostname:/ {print $2}')"
+    if [[ "$existing_hostname" != "$CT_HOSTNAME" && "${FORCE_REUSE:-0}" != "1" ]]; then
+      die "CTID $CTID gehoert zu Hostname '${existing_hostname:-<keiner>}' statt '$CT_HOSTNAME' – anderes CTID waehlen oder FORCE_REUSE=1 gezielt setzen."
+    fi
     msg_ok "CT $CTID existiert – Re-Use (Update-Pfad)"
   else
     pct create "$CTID" "${TEMPLATE_STORE}:vztmpl/${TEMPLATE}" \
@@ -188,14 +222,17 @@ setup_services(){
   fetch_to_tmp "motorrad-routenplaner.service" "$svc_tmp"
   fetch_to_tmp "Caddyfile" "$caddy_tmp"
   fetch_to_tmp "caddy-fallback.service" "$fb_tmp"
-  sed "s/:443/:${HTTPS_PORT}/" "$caddy_tmp" > "$caddy_gen"
+  sed -e "s/:443/:${HTTPS_PORT}/" -e "s/127\.0\.0\.1:8080/127.0.0.1:${APP_PORT}/" "$caddy_tmp" > "$caddy_gen"
+  if [[ "$HTTPS_PORT" != "443" ]]; then
+    sed -i "s#https://{http.request.host}{uri}#https://{http.request.host}:${HTTPS_PORT}{uri}#" "$caddy_gen"
+  fi
   pct push "$CTID" "$svc_tmp" /etc/systemd/system/motorrad-routenplaner.service
   rm -f "$svc_tmp"
   pct push "$CTID" "$fb_tmp" /tmp/caddy-fallback.service
   rm -f "$fb_tmp"
   # Caddy-Installation: Cloudsmith liefert 402 (Heartbleed der Paketquelle ist tot),
   # daher Distro-Paket bevorzugen, GitHub-Release als Fallback.
-  pct exec "$CTID" -- bash -ec "rm -f /etc/apt/sources.list.d/caddy-stable.list /etc/apt/sources.list.d/caddy-testing.list; apt-get update; if apt-cache show caddy 2>/dev/null | grep -q '^Package: caddy'; then apt-get install -y caddy; else CADDY_VER='2.11.7'; echo \"Caddy nicht in Distro-Quellen – Fallback GitHub-Release v\$CADDY_VER\"; cd /tmp && curl -fsSL -o caddy.tgz \"https://github.com/caddyserver/caddy/releases/download/v\$CADDY_VER/caddy_\${CADDY_VER}_linux_amd64.tar.gz\" && tar -xzf caddy.tgz caddy && install -m 0755 caddy /usr/bin/caddy && rm -f caddy.tgz && id -u caddy >/dev/null 2>&1 || useradd --system --home /var/lib/caddy --shell /usr/sbin/nologin caddy; mkdir -p /etc/caddy /var/lib/caddy && chown caddy:caddy /etc/caddy /var/lib/caddy && cp /tmp/caddy-fallback.service /lib/systemd/system/caddy.service; fi"
+  pct exec "$CTID" -- bash -ec "rm -f /etc/apt/sources.list.d/caddy-stable.list /etc/apt/sources.list.d/caddy-testing.list; apt-get update; if apt-cache show caddy 2>/dev/null | grep -q '^Package: caddy'; then apt-get install -y caddy; else CADDY_VER='2.11.7'; echo \"Caddy nicht in Distro-Quellen – Fallback GitHub-Release v\$CADDY_VER\"; cd /tmp; curl -fsSL -o caddy.tgz \"https://github.com/caddyserver/caddy/releases/download/v\$CADDY_VER/caddy_\${CADDY_VER}_linux_amd64.tar.gz\"; tar -xzf caddy.tgz caddy; install -m 0755 caddy /usr/bin/caddy; rm -f caddy.tgz; id -u caddy >/dev/null 2>&1 || useradd --system --home /var/lib/caddy --shell /usr/sbin/nologin caddy; mkdir -p /etc/caddy /var/lib/caddy; chown caddy:caddy /etc/caddy /var/lib/caddy; cp /tmp/caddy-fallback.service /lib/systemd/system/caddy.service; fi"
   pct exec "$CTID" -- bash -ec "cp -n /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak 2>/dev/null || true"
   pct push "$CTID" "$caddy_gen" /etc/caddy/Caddyfile
   rm -f "$caddy_tmp" "$caddy_gen"
@@ -204,7 +241,7 @@ setup_services(){
   # Fehler 35), on-demand wäre DHCP-fragil. Regenerieren nur bei IP-Wechsel.
   # Caddy läuft als User caddy (Debian-Unit) – Key/Cert müssen ihm gehören,
   # sonst startet der Service nicht (nur validate läuft als root und passiert).
-  pct exec "$CTID" -- bash -ec "apt-get install -y openssl && id -u caddy >/dev/null 2>&1 || useradd --system --home /var/lib/caddy --shell /usr/sbin/nologin caddy; if ! openssl x509 -in /etc/caddy/motorrad.crt -noout -text 2>/dev/null | grep -Eq 'IP Address:${IP}([^0-9.]|\$)'; then openssl req -x509 -nodes -days 3650 -newkey rsa:2048 -keyout /etc/caddy/motorrad.key -out /etc/caddy/motorrad.crt -subj '/CN=motorrad-routenplaner' -addext 'subjectAltName=IP:${IP},IP:127.0.0.1,DNS:motorrad-routenplaner' && echo 'TLS-Zertifikat (10J, SANs ${IP}/127.0.0.1) erzeugt'; else echo 'TLS-Zertifikat passt zur IP ${IP}'; fi; chown caddy:caddy /etc/caddy/motorrad.key /etc/caddy/motorrad.crt && chmod 600 /etc/caddy/motorrad.key && chmod 644 /etc/caddy/motorrad.crt"
+  pct exec "$CTID" -- bash -ec "apt-get install -y openssl; id -u caddy >/dev/null 2>&1 || useradd --system --home /var/lib/caddy --shell /usr/sbin/nologin caddy; if ! openssl x509 -in /etc/caddy/motorrad.crt -noout -text 2>/dev/null | grep -Eq 'IP Address:${IP}([^0-9.]|\$)'; then openssl req -x509 -nodes -days 3650 -newkey rsa:2048 -keyout /etc/caddy/motorrad.key -out /etc/caddy/motorrad.crt -subj '/CN=motorrad-routenplaner' -addext 'subjectAltName=IP:${IP},IP:127.0.0.1,DNS:motorrad-routenplaner' && echo 'TLS-Zertifikat (10J, SANs ${IP}/127.0.0.1) erzeugt'; else echo 'TLS-Zertifikat passt zur IP ${IP}'; fi; chown caddy:caddy /etc/caddy/motorrad.key /etc/caddy/motorrad.crt && chmod 600 /etc/caddy/motorrad.key && chmod 644 /etc/caddy/motorrad.crt"
   pct exec "$CTID" -- bash -ec "(command -v ufw >/dev/null && ufw allow 80,${HTTPS_PORT},${APP_PORT}/tcp || true); (iptables -C INPUT -p tcp --dport ${APP_PORT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${APP_PORT} -j ACCEPT 2>/dev/null || true)"
   # Restart statt Reload: nach Paketwechsel (z.B. 2.11->2.6) spricht das neue
   # caddy-Binary ggf. gegen die Admin-API des alten Prozesses – Restart umgeht
