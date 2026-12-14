@@ -37,6 +37,8 @@ const de: Dict = {
 
   "nav.enter": "🧭 Navigation",
   "nav.exit": "✕ Beenden",
+  "mobile.edit": "✏️ Eingabe",
+  "mobile.map": "🗺️ Karte",
 
   "wp.title": "Wegpunkte",
   "wp.locating": "📍 Standort wird ermittelt …",
@@ -151,6 +153,8 @@ const en: Dict = {
 
   "nav.enter": "🧭 Navigate",
   "nav.exit": "✕ Exit",
+  "mobile.edit": "✏️ Edit",
+  "mobile.map": "🗺️ Map",
 
   "wp.title": "Waypoints",
   "wp.locating": "📍 Locating …",
@@ -265,6 +269,8 @@ const es: Dict = {
 
   "nav.enter": "🧭 Navegar",
   "nav.exit": "✕ Salir",
+  "mobile.edit": "✏️ Editar",
+  "mobile.map": "🗺️ Mapa",
 
   "wp.title": "Puntos de ruta",
   "wp.locating": "📍 Localizando …",

@@ -239,6 +239,7 @@ Erstellt LXC `motorrad-routenplaner` (nächste freie ID, Debian 12, 2vCPU/2GB/12
   - Zertifikat: liegt im CT unter `/etc/caddy/motorrad.crt` (10 Jahre gültig, SANs für CT-IP + 127.0.0.1), kann am Handy als vertrauenswürdig importiert werden (`pct exec <CTID> -- cat /etc/caddy/motorrad.crt`) — danach keine Warnung mehr. Bei IP-Wechsel Script erneut laufen lassen (regeneriert automatisch).
   - Hinweis-Flag: der Einzeiler sichert eine vorhandene `/etc/caddy/Caddyfile` vorher per `cp -n` nach `Caddyfile.bak`.
   - Echte Domain/Let's Encrypt: Caddy-Site auf `tls meinedomain.de` umstellen (statt `tls internal`), Ports 80/443 öffentlich erreichbar machen und DNS auf den Host zeigen lassen — dann stellt Caddy automatisch ein gültiges Zertifikat aus.
+  - Mobil (<800 px) schaltet die App per Tab-Leiste unten zwischen **Eingabe** und **Karte** um — die Karte hat dann die volle Höhe; sobald eine Route berechnet ist, springt sie automatisch auf die Karte (komplette Route eingepasst). Antippen der Karte setzt Wegpunkte, Wischen verschiebt nur die Karte (kein versehentlicher Punkt).
 - Update: Script erneut laufen lassen (idempotent: git pull + rebuild, kein neuer CT).
 - Deinstall: `pct stop <CTID> && pct destroy <CTID>`.
 - Am Ende zeigt das Script eine gerahmte Erfolgs-Box mit Desktop-/Handy-URL und allen Befehlen (Update, Zertifikat, Deinstall) auf einen Blick — farbig nur im Terminal, im gepipten `install.log` bleibt sie ANSI-frei und kopierbar.

@@ -30,6 +30,10 @@ interface Props {
   disabledRoadworks: Set<string>;
   toggleRoadwork: (id: string) => void;
   route: RouteResult | null;
+  // Nur mobil sichtbar (in der Eingabe-Ansicht ersetzt die Sidebar die
+  // ausgeblendete Statusleiste – sonst wären Fehler/Spinner unsichtbar).
+  routeLoading: boolean;
+  routeError: string | null;
   // Essen (bereits nach Qualität gefiltert) + Gesamtzahl gefundener Treffer
   pois: Poi[];
   foodTotal: number;
@@ -124,6 +128,15 @@ export default function Sidebar(p: Props) {
         </button>
 
         {p.waypoints.length === 0 && <p className="muted">{t("wp.empty")}</p>}
+
+        {(p.routeLoading || p.routeError) && (
+          <div className="sidebar-route-status">
+            {p.routeLoading && <span className="spinner">{t("sb.calculating")}</span>}
+            {!p.routeLoading && p.routeError && (
+              <span className="error">{t("common.error", { msg: p.routeError })}</span>
+            )}
+          </div>
+        )}
 
         <ul className="wp-list">
           {p.waypoints.map((w, i) => {

@@ -24,6 +24,8 @@ interface Props {
   onHoverM: (m: number | null) => void;
   onMapClick: (lng: number, lat: number) => void;
   onTogglePoi: (poi: Poi) => void;
+  /** Mobile Ansicht (Eingabe/Karte); beim Wechsel auf "map" Route komplett einpassen. */
+  mobileView?: "edit" | "map";
 }
 
 /** LineString-Koordinaten der berechneten Route. */
@@ -108,7 +110,20 @@ export default function MapView(props: Props) {
       syncMarkers();
     });
 
+    // Tap von Drag unterscheiden: Wer die Karte schiebt (v.a. auf Mobil),
+    // will keinen Wegpunkt setzen. Nur kurze Taps ohne Bewegung zählen.
+    let downAt: { x: number; y: number } | null = null;
+    map.getCanvas().addEventListener("pointerdown", (ev) => {
+      downAt = { x: ev.clientX, y: ev.clientY };
+    });
+
     map.on("click", (e) => {
+      if (downAt) {
+        const rect = map.getCanvas().getBoundingClientRect();
+        const moved = Math.hypot(e.point.x - (downAt.x - rect.left), e.point.y - (downAt.y - rect.top));
+        downAt = null;
+        if (moved > 8) return;
+      }
       // Klick auf eine Alternativroute -> als aktive Variante wählen (kein neuer Wegpunkt).
       const hits = map.queryRenderedFeatures(e.point, { layers: ["alt-lines"] });
       const idx = hits[0]?.properties?.idx;
@@ -141,7 +156,12 @@ export default function MapView(props: Props) {
     map.getCanvas().addEventListener("mouseleave", () => cbRef.current.onHoverM(null));
 
     mapRef.current = map;
+    // Container-Größe folgt dem Layout (Mobil: Karte wird ein-/ausgeblendet) –
+    // MapLibre beim Wechsel auf die volle Kartengröße neu vermessen.
+    const ro = new ResizeObserver(() => map.resize());
+    if (containerRef.current) ro.observe(containerRef.current);
     return () => {
+      ro.disconnect();
       map.remove();
       mapRef.current = null;
       loadedRef.current = false;
@@ -151,6 +171,17 @@ export default function MapView(props: Props) {
 
   // Route aktualisieren + einpassen
   useEffect(syncRoute, [props.route]);
+  // Mobil auf die volle Karte gewechselt: Größe steht jetzt erst fest –
+  // im nächsten Frame neu vermessen und die komplette Route einpassen.
+  useEffect(() => {
+    if (props.mobileView !== "map") return;
+    const raf = requestAnimationFrame(() => {
+      mapRef.current?.resize();
+      syncRoute();
+    });
+    return () => cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.mobileView]);
   // Alternativrouten (nicht gewählte Varianten) zeichnen
   useEffect(syncAltRoutes, [props.allRoutes, props.selectedRouteIdx]);
   // Hover-Punkt (Streckenposition) anzeigen/verschieben
@@ -182,7 +213,15 @@ export default function MapView(props: Props) {
           const g = f.geometry;
           if (g.type === "LineString") g.coordinates.forEach((c) => b.extend(c as [number, number]));
         }
-        if (!b.isEmpty()) map.fitBounds(b, { padding: 60, maxZoom: 14 });
+        if (!b.isEmpty()) {
+          // Padding an der Karten-Größe messen: fixe 60px fressen auf einer
+          // kleinen Mobil-Karte (200px hoch) fast die Hälfte der Höhe.
+          const w = map.getContainer().clientWidth || 800;
+          const h = map.getContainer().clientHeight || 600;
+          const padX = Math.max(20, Math.min(60, Math.round(w * 0.08)));
+          const padY = Math.max(20, Math.min(60, Math.round(h * 0.08)));
+          map.fitBounds(b, { padding: { top: padY, bottom: padY, left: padX, right: padX }, maxZoom: 14 });
+        }
       } catch {
         /* ignore */
       }
@@ -270,11 +309,13 @@ export default function MapView(props: Props) {
     popupsRef.current.forEach((pp) => pp.remove());
     popupsRef.current = [];
     const p = cbRef.current;
+    // Touch-Geräte: Marker größer (Finger statt Mauszeiger, Handschuhe).
+    const touchBonus = window.matchMedia("(pointer: coarse)").matches ? 8 : 0;
 
     // Wegpunkte: A, B, C ...
     p.waypoints.forEach((wp, i) => {
       const letter = String.fromCharCode(65 + i);
-      const el = markerEl(letter, "#ff7a18");
+      const el = markerEl(letter, "#ff7a18", 26 + touchBonus);
       const m = new maplibregl.Marker({ element: el })
         .setLngLat([wp.lng, wp.lat])
         .setPopup(new maplibregl.Popup({ offset: 16 }).setText(wp.label))
@@ -285,7 +326,7 @@ export default function MapView(props: Props) {
     // Baustellen
     p.roadworks.forEach((rw) => {
       const active = p.avoidConstruction && !p.disabledRoadworks.has(rw.id);
-      const el = markerEl("⚠", active ? "#ff5470" : "#9aa3b2", 22);
+      const el = markerEl("⚠", active ? "#ff5470" : "#9aa3b2", 22 + touchBonus);
       const m = new maplibregl.Marker({ element: el })
         .setLngLat([rw.lng, rw.lat])
         .setPopup(
@@ -306,7 +347,7 @@ export default function MapView(props: Props) {
       const isFuel = poi.category === "fuel";
       const icon = isFuel ? "⛽" : "🍴";
       const baseColor = isFuel ? "#7ad1a0" : "#ffd24a";
-      const el = markerEl(icon, selected ? "#18a0ff" : baseColor, 22);
+      const el = markerEl(icon, selected ? "#18a0ff" : baseColor, 22 + touchBonus);
       el.addEventListener("click", (ev) => {
         ev.stopPropagation();
         cbRef.current.onTogglePoi(poi);
@@ -334,7 +375,7 @@ export default function MapView(props: Props) {
     // Maut 💶 / Fähren ⛴️ entlang der Route
     (p.route?.features ?? []).forEach((f) => {
       const isFerry = f.kind === "ferry";
-      const el = markerEl(isFerry ? "⛴️" : "💶", isFerry ? "#6cc0ff" : "#ffcf6c", 22);
+      const el = markerEl(isFerry ? "⛴️" : "💶", isFerry ? "#6cc0ff" : "#ffcf6c", 22 + touchBonus);
       attachHoverPopup(
         map,
         el,
@@ -353,7 +394,7 @@ export default function MapView(props: Props) {
 
     // Wetter-Stützpunkte entlang der Route
     p.weather.forEach((w) => {
-      const el = markerEl(weatherIcon(w.weatherCode), "#ffffff", 24);
+      const el = markerEl(weatherIcon(w.weatherCode), "#ffffff", 24 + touchBonus);
       el.style.fontSize = "15px";
       const temps =
         w.tempMin != null && w.tempMax != null

@@ -57,6 +57,10 @@ export default function App() {
   const [selectedRouteIdx, setSelectedRouteIdx] = useState(0);
   // Navigations-Vollbild: nur Karte + Kompakt-Statusleiste (für die Fahrt).
   const [navMode, setNavMode] = useState(false);
+  // Mobile Ansicht (<800px per CSS): Eingabe ODER volle Karte – statt der
+  // Karte als 32vh-Streifen unter der Sidebar. Desktop ignoriert das (beides sichtbar).
+  const [mobileView, setMobileView] = useState<"edit" | "map">("edit");
+  const hadRouteRef = useRef(false);
   useEffect(() => {
     if (!navMode) return;
     const onKey = (e: KeyboardEvent) => {
@@ -72,6 +76,16 @@ export default function App() {
     [route],
   );
   const activeRoute = allRoutes[selectedRouteIdx] ?? route;
+
+  useEffect(() => {
+    const hasRoute = activeRoute != null;
+    // Erste Route auf Mobil: automatisch auf die (volle) Karte schalten –
+    // der Nutzer hat gerade eingegeben und will das Ergebnis sehen.
+    if (hasRoute && !hadRouteRef.current && window.matchMedia("(max-width: 800px)").matches) {
+      setMobileView("map");
+    }
+    hadRouteRef.current = hasRoute;
+  }, [activeRoute]);
 
   const [pois, setPois] = useState<Poi[]>([]);
   const [selectedPois, setSelectedPois] = useState<Set<string>>(new Set());
@@ -406,6 +420,7 @@ export default function App() {
   return (
     <div
       className={`app${navMode ? " nav" : ""}`}
+      data-mobile-view={mobileView}
       style={{ ["--sidebar-w" as string]: `${sidebarWidth}px` } as React.CSSProperties}
     >
       <TopBar />
@@ -427,6 +442,8 @@ export default function App() {
         disabledRoadworks={disabledRoadworks}
         toggleRoadwork={toggleRoadwork}
         route={route}
+        routeLoading={routeLoading}
+        routeError={routeError}
         pois={filteredFood}
         foodTotal={pois.length}
         selectedPois={selectedPois}
@@ -481,6 +498,7 @@ export default function App() {
           onHoverM={setHoverM}
           onMapClick={(lng, lat) => addWaypoint(lng, lat)}
           onTogglePoi={togglePoi}
+          mobileView={mobileView}
         />
         <StatusBar
           route={activeRoute}
@@ -494,6 +512,22 @@ export default function App() {
           onHoverM={setHoverM}
           onToggleNav={() => setNavMode((v) => !v)}
         />
+      </div>
+      {/* Mobile Umschalter Eingabe/Karte (nur <800px sichtbar, per CSS) */}
+      <div className="mobile-tabs">
+        <button
+          className={`mobile-tab${mobileView === "edit" ? " active" : ""}`}
+          onClick={() => setMobileView("edit")}
+        >
+          {t("mobile.edit")}
+        </button>
+        <button
+          className={`mobile-tab${mobileView === "map" ? " active" : ""}`}
+          onClick={() => setMobileView("map")}
+        >
+          {t("mobile.map")}
+          {activeRoute && <span className="mobile-tab-dot" aria-hidden="true">●</span>}
+        </button>
       </div>
     </div>
   );
