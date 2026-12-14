@@ -14,17 +14,24 @@ DISK_GB="${DISK_GB:-12}"
 APP_PORT="${APP_PORT:-8080}"
 HTTPS_PORT="${HTTPS_PORT:-443}"
 REPO="${REPO:-mzluzifer/motorrad-routenplaner}"
-BRANCH="${BRANCH:-main}"
+BRANCH="${BRANCH:-}"
+# APP_REF gepinnt auf Release-Tag (Stand 2026-12-14 == main-HEAD des App-Repos);
+# BRANCH bleibt als Legacy-Override (APP_REF oder BRANCH=<branch/tag> setzen).
+APP_REF="${APP_REF:-${BRANCH:-v0.7.0}}"
 INSTALL_REPO="${INSTALL_REPO:-HatchetMan111/MotorradRoutenPlan-Proxmox}"
 INSTALL_BRANCH="${INSTALL_BRANCH:-main}"
+# INSTALL_REF erlaubt Pin auf Commit-SHA fuer reproduzierbare Installationen;
+# Default bleibt der Branch, weil ein SHA-Pin hier auf dem Pre-Fix-Snapshot zeigen wuerde.
+INSTALL_REF="${INSTALL_REF:-$INSTALL_BRANCH}"
 BROUTER_URL="${BROUTER_URL:-https://brouter.de/brouter}"
 CONTACT_EMAIL="${CONTACT_EMAIL:-}"
-RAW_BASE="https://raw.githubusercontent.com/${INSTALL_REPO}/${INSTALL_BRANCH}/install"
+RAW_BASE="https://raw.githubusercontent.com/${INSTALL_REPO}/${INSTALL_REF}/install"
 DIAG_ARMED=0
+TMPFILES=()
 log(){ printf '%s %s\n' "[$(date +%H:%M:%S)]" "$*"; }
 msg_ok(){ log "✔ $*"; }
 msg_err(){ log "✖ $*" >&2; }
-die(){ msg_err "$*"; msg_err "Fehler in Zeile ${BASH_LINENO[0]}, Exit-Code $? – bei Bedarf: bash -x install/motorrad-routenplaner.sh 2>&1 | tee install.log"; exit 1; }
+die(){ local rc=$? loc=""; loc="$(caller 0 2>/dev/null || true)"; msg_err "$*"; msg_err "Abbruch bei ${loc:-<unbekannt>} (Exit-Code $rc) – Diagnose: bash -x install/motorrad-routenplaner.sh 2>&1 | tee install.log (darin CONTACT_EMAIL anonymisieren, bevor du das Log teilst)"; exit 1; }
 dump_diagnostics(){
   [[ -n "${CTID:-}" ]] || return 0
   pct status "$CTID" >/dev/null 2>&1 || return 0
@@ -46,8 +53,13 @@ on_err(){
   if [[ "$DIAG_ARMED" -eq 1 ]]; then dump_diagnostics; fi
 }
 trap on_err ERR
+cleanup_tmp(){
+  local f=""
+  for f in "${TMPFILES[@]+"${TMPFILES[@]}"}"; do rm -f "$f"; done
+}
+trap cleanup_tmp EXIT
 require_root(){ [[ ${EUID:-$(id -u)} -eq 0 ]] || die "Als root auf dem Proxmox-Host ausführen."; }
-require_pve(){ command -v pct >/dev/null && command -v pveam >/dev/null || die "pct/pveam nicht gefunden – auf Proxmox-Host ausführen."; }
+require_pve(){ if ! command -v pct >/dev/null || ! command -v pveam >/dev/null; then die "pct/pveam nicht gefunden – auf Proxmox-Host ausführen."; fi; }
 validate_int_range(){
   local name="$1" value="$2" min="$3" max="$4"
   [[ "$value" =~ ^[0-9]+$ ]] || die "$name='$value' ist keine ganze Zahl (Env-Override pruefen)."
@@ -63,6 +75,8 @@ validate_inputs(){
   validate_int_range HTTPS_PORT "$HTTPS_PORT" 1 65535
   [[ "$APP_PORT" != "$HTTPS_PORT" ]] || die "APP_PORT und HTTPS_PORT duerfen nicht identisch sein (beide '$APP_PORT')."
   [[ "$BRIDGE" =~ ^[A-Za-z0-9_.-]+$ ]] || die "BRIDGE='$BRIDGE' ist kein gueltiger Bridge-Name."
+  [[ "$APP_REF" =~ ^[A-Za-z0-9][A-Za-z0-9/_.\-]*$ ]] || die "APP_REF='$APP_REF' ist kein gueltiger Branch-/Tag-/SHA-Name."
+  [[ "$INSTALL_REF" =~ ^[A-Za-z0-9][A-Za-z0-9/_.\-]*$ ]] || die "INSTALL_REF='$INSTALL_REF' ist kein gueltiger Branch-/Tag-/SHA-Name."
   ip link show "$BRIDGE" type bridge >/dev/null 2>&1 || die "Bridge '$BRIDGE' existiert auf diesem Host nicht ('ip link show type bridge' pruefen oder BRIDGE=<name> setzen)."
   if [[ -n "$CONTACT_EMAIL" ]]; then
     [[ "$CONTACT_EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]] || die "CONTACT_EMAIL='$CONTACT_EMAIL' ist keine gueltige E-Mail-Adresse."
@@ -120,33 +134,57 @@ ensure_template(){
   else
     log "Template $TEMPLATE noch nicht lokal vorhanden – versuche Download direkt"
   fi
+  storage_supports_content "$TEMPLATE_STORE" vztmpl || die "Storage '$TEMPLATE_STORE' unterstuetzt Content-Typ 'vztmpl' nicht ('pvesh get /storage/$TEMPLATE_STORE' pruefen oder TEMPLATE_STORE=<store> setzen)."
   pveam download "$TEMPLATE_STORE" "$TEMPLATE" || die "Template-Download fehlgeschlagen. Hinweis: TEMPLATE=<name> TEMPLATE_STORE=<store> setzen (z.B. TEMPLATE=$TEMPLATE TEMPLATE_STORE=$TEMPLATE_STORE)"
   msg_ok "Template bereit ($TEMPLATE_STORE:$TEMPLATE)"
 }
+storage_supports_content(){
+  # $1=Storage, $2=Content-Typ (z.B. rootdir, vztmpl). Leerer Content-Wert in
+  # 'pvesh get /storage/<id>' bedeutet PVE-Default (enthaelt rootdir+vztmpl) -> unterstuetzt.
+  local content=""
+  content="$(pvesh get "/storage/$1" 2>/dev/null | awk -F': *' '$1=="content"{print $2; exit}' || true)"
+  [[ -z "$content" || ",$content," == *",$2,"* ]]
+}
 ensure_storage(){
   if pvesm status 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "$STORAGE"; then
+    storage_supports_content "$STORAGE" rootdir || die "Storage '$STORAGE' existiert, unterstuetzt aber Content-Typ 'rootdir' nicht ('pvesh get /storage/$STORAGE' pruefen oder STORAGE=<store> setzen)."
     msg_ok "Storage bereit ($STORAGE)"
     return 0
   fi
-  log "Storage $STORAGE nicht in 'pvesm status' – suche Fallback (erster aktiver dir/lvm Store mit Platz)"
-  local fallback=""
-  fallback="$(pvesm status 2>/dev/null | awk 'NR>1 && ($2=="dir" || $2=="lvm" || $2=="lvmthin" || $2=="zfspool") && $6>0 {print $1; exit}')"
+  log "Storage $STORAGE nicht in 'pvesm status' – suche Fallback (erster dir/lvm-Store mit Platz und rootdir-Content)"
+  local fallback="" cand=""
+  while read -r cand; do
+    if storage_supports_content "$cand" rootdir; then fallback="$cand"; break; fi
+  done < <(pvesm status 2>/dev/null | awk 'NR>1 && ($2=="dir" || $2=="lvm" || $2=="lvmthin" || $2=="zfspool") && $6>0 {print $1}')
   if [[ -n "$fallback" ]]; then
     log "Fallback-Storage: $fallback (Hinweis: STORAGE=<store> setzt Override, z.B. STORAGE=$STORAGE)"
     STORAGE="$fallback"
     msg_ok "Storage bereit ($STORAGE via Fallback)"
   else
-    die "Storage $STORAGE nicht gefunden und kein Fallback verfügbar. Hinweis: 'pvesm status' prüfen und STORAGE=<store> setzen."
+    die "Storage $STORAGE nicht gefunden und kein Fallback mit rootdir-Content verfuegbar. Hinweis: 'pvesm status' pruefen und STORAGE=<store> setzen."
   fi
 }
-ct_ip(){ pct exec "$CTID" -- ip -4 -o addr show dev eth0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1; }
-wait_for_ip(){
-  local ip=""
-  for _ in $(seq 1 12); do
-    ip="$(ct_ip || true)"
-    if [[ -n "$ip" ]]; then echo "$ip"; return 0; fi
-    sleep 5
+ct_ip(){
+  local dev=""
+  dev="$(pct exec "$CTID" -- ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}' || true)"
+  [[ -n "$dev" ]] || dev="eth0"
+  pct exec "$CTID" -- ip -4 -o addr show dev "$dev" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1
+}
+wait_until(){
+  # wait_until <Name> <Timeout[s]> <Test-Kommando...>: pollt alle 5s bis Erfolg/Timeout.
+  local name="$1" timeout_s="$2"; shift 2
+  local waited=0
+  while ! "$@" >/dev/null 2>&1; do
+    if [[ $waited -ge $timeout_s ]]; then msg_err "$name nicht bereit nach ${timeout_s}s (Timeout)."; return 1; fi
+    sleep 5; waited=$((waited+5))
   done
+  return 0
+}
+CT_IP_CANDIDATE=""
+_ct_ip_ready(){ CT_IP_CANDIDATE="$(ct_ip || true)"; [[ -n "$CT_IP_CANDIDATE" ]]; }
+_services_active(){ pct exec "$CTID" -- systemctl is-active --quiet caddy && pct exec "$CTID" -- systemctl is-active --quiet motorrad-routenplaner; }
+wait_for_ip(){
+  if wait_until "CT-IP" 60 _ct_ip_ready; then echo "$CT_IP_CANDIDATE"; return 0; fi
   msg_err "Keine CT-IP nach 60s (DHCP?). Ausgabe von 'pct exec $CTID -- ip a':"
   pct exec "$CTID" -- ip a 2>&1 || true
   die "Keine CT-IP gefunden (DHCP?)."
@@ -159,7 +197,7 @@ fetch_to_tmp(){
     log "Nutze lokale Datei install/$src"
   else
     log "Keine lokale Datei install/$src – lade $RAW_BASE/$src"
-    wget -qO "$dest" "$RAW_BASE/$src" || { local code=$?; die "Download fehlgeschlagen (Exit $code): $RAW_BASE/$src"; }
+    wget -q --timeout=30 --tries=3 -O "$dest" "$RAW_BASE/$src" || { local code=$?; die "Download fehlgeschlagen (Exit $code): $RAW_BASE/$src"; }
   fi
 }
 create_or_reuse_ct(){
@@ -171,20 +209,34 @@ create_or_reuse_ct(){
     fi
     msg_ok "CT $CTID existiert – Re-Use (Update-Pfad)"
   else
+    ensure_template
     pct create "$CTID" "${TEMPLATE_STORE}:vztmpl/${TEMPLATE}" \
       --hostname "$CT_HOSTNAME" --cores "$CORES" --memory "$MEMORY_MB" \
       --rootfs "${STORAGE}:${DISK_GB}" --net0 "name=eth0,bridge=${BRIDGE},ip=dhcp" \
       --unprivileged 1 --onboot 1 --start 1
     msg_ok "CT $CTID erstellt ($CT_HOSTNAME, ${CORES}vCPU/${MEMORY_MB}MB/${DISK_GB}GB)"
   fi
-  pct start "$CTID" 2>/dev/null || true
+  if pct status "$CTID" 2>/dev/null | grep -q "status: running"; then
+    log "CT $CTID laeuft bereits"
+  else
+    pct start "$CTID" || die "CT $CTID liess sich nicht starten – 'pct status $CTID' und 'pct config $CTID' pruefen."
+  fi
   IP="$(wait_for_ip)"
   log "CT-IP=$IP"
 }
 setup_app_in_ct(){
-  if [[ -z "$CONTACT_EMAIL" && -t 0 ]]; then read -rp "CONTACT_EMAIL (echte Mail für Nominatim): " CONTACT_EMAIL; fi
+  if [[ -z "$CONTACT_EMAIL" && -t 0 ]]; then
+    if [[ -t 1 ]] && command -v whiptail >/dev/null 2>&1; then
+      if ! CONTACT_EMAIL="$(whiptail --title "Motorrad-Routenplaner" --inputbox "CONTACT_EMAIL (echte Mail fuer Nominatim):" 10 70 "" 3>&1 1>&2 2>&3)"; then
+        die "Setup abgebrochen (whiptail Cancel/ESC): CONTACT_EMAIL per Env setzen, z.B. CONTACT_EMAIL=du@beispiel.de $0"
+      fi
+    else
+      read -rp "CONTACT_EMAIL (echte Mail für Nominatim): " CONTACT_EMAIL
+    fi
+  fi
   [[ -n "$CONTACT_EMAIL" ]] || die "CONTACT_EMAIL fehlt. Z.B. CONTACT_EMAIL=du@beispiel.de $0"
   [[ "$CONTACT_EMAIL" != *example.com* ]] || die "CONTACT_EMAIL darf kein example.com enthalten (Nominatim blockt 403)."
+  [[ "$CONTACT_EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]] || die "CONTACT_EMAIL='$CONTACT_EMAIL' ist keine gueltige E-Mail-Adresse."
   pct exec "$CTID" -- bash -es <<EOF
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
@@ -193,17 +245,21 @@ if ! command -v node >/dev/null || ! node -v | grep -q "v22"; then
   curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
   apt-get install -y nodejs
 fi
-if [[ -d /opt/motorrad-routenplaner/.git ]]; then git -C /opt/motorrad-routenplaner fetch origin && git -C /opt/motorrad-routenplaner checkout "$BRANCH" && git -C /opt/motorrad-routenplaner pull --ff-only
-else git clone -b "$BRANCH" "https://github.com/$REPO.git" /opt/motorrad-routenplaner; fi
+id -u motorrad >/dev/null 2>&1 || useradd --system --home /opt/motorrad-routenplaner --shell /usr/sbin/nologin motorrad
+if [[ -d /opt/motorrad-routenplaner/.git ]]; then
+  if [[ -n "$(git -C /opt/motorrad-routenplaner status --porcelain)" ]]; then echo "LOKALE AENDERUNGEN im CT-Checkout (/opt/motorrad-routenplaner) – Update abgebrochen, erst sichern/zuruecksetzen."; git -C /opt/motorrad-routenplaner status --short; exit 1; fi
+  git -C /opt/motorrad-routenplaner fetch --depth 1 origin "$APP_REF" && git -C /opt/motorrad-routenplaner checkout FETCH_HEAD
+else git clone --depth 1 --branch "$APP_REF" "https://github.com/$REPO.git" /opt/motorrad-routenplaner; fi
 # Platte ist knapp (8-GB-CTs liefen voll: npm-Cache + apt-Archive): aufräumen, Stand loggen.
 df -h / | tail -n 1
 apt-get clean
-npm cache clean --force 2>/dev/null || true
 journalctl --vacuum-size=100M 2>/dev/null || true
 cd /opt/motorrad-routenplaner && npm ci && npm run build
 # Build-Artefakte hart prüfen – kein stilles Weiterlaufen bei halbem Build (ENOSPC!).
 [[ -f backend/dist/index.js && -f frontend/dist/index.html ]] || { echo "BUILD-ARTEFAKTE FEHLEN (backend/dist/index.js, frontend/dist/index.html) – Platte voll? Siehe df oben."; df -h /; exit 1; }
+npm cache clean --force 2>/dev/null || true
 if grep -q "127.0.0.1" backend/dist/index.js; then sed -i 's/127\.0\.0\.1/0.0.0.0/g' backend/dist/index.js; echo "Bind-Patch 0.0.0.0 angewendet"; fi
+grep -q "0\.0\.0\.0" backend/dist/index.js || { echo "BIND-PATCH NICHT ANGEWENDET – Upstream-Listen-Host geaendert? App wuerde nur auf 127.0.0.1 lauschen."; exit 1; }
 cat > /opt/motorrad-routenplaner/backend/.env <<ENVEOF
 PORT="$APP_PORT"
 BROUTER_URL="$BROUTER_URL"
@@ -212,6 +268,8 @@ NOMINATIM_URL=https://nominatim.openstreetmap.org
 AUTOBAHN_URL=https://verkehr.autobahn.de/o/autobahn
 CONTACT_EMAIL="$CONTACT_EMAIL"
 ENVEOF
+chown motorrad:motorrad /opt/motorrad-routenplaner/backend/.env
+chmod 600 /opt/motorrad-routenplaner/backend/.env
 EOF
   msg_ok "App gebaut + .env geschrieben"
 }
@@ -219,6 +277,7 @@ setup_services(){
   DIAG_ARMED=1
   local svc_tmp caddy_tmp caddy_gen fb_tmp
   svc_tmp="$(mktemp)"; caddy_tmp="$(mktemp)"; caddy_gen="$(mktemp)"; fb_tmp="$(mktemp)"
+  TMPFILES+=("$svc_tmp" "$caddy_tmp" "$caddy_gen" "$fb_tmp")
   fetch_to_tmp "motorrad-routenplaner.service" "$svc_tmp"
   fetch_to_tmp "Caddyfile" "$caddy_tmp"
   fetch_to_tmp "caddy-fallback.service" "$fb_tmp"
@@ -232,7 +291,33 @@ setup_services(){
   rm -f "$fb_tmp"
   # Caddy-Installation: Cloudsmith liefert 402 (Heartbleed der Paketquelle ist tot),
   # daher Distro-Paket bevorzugen, GitHub-Release als Fallback.
-  pct exec "$CTID" -- bash -ec "rm -f /etc/apt/sources.list.d/caddy-stable.list /etc/apt/sources.list.d/caddy-testing.list; apt-get update; if apt-cache show caddy 2>/dev/null | grep -q '^Package: caddy'; then apt-get install -y caddy; else CADDY_VER='2.11.7'; echo \"Caddy nicht in Distro-Quellen – Fallback GitHub-Release v\$CADDY_VER\"; cd /tmp; curl -fsSL -o caddy.tgz \"https://github.com/caddyserver/caddy/releases/download/v\$CADDY_VER/caddy_\${CADDY_VER}_linux_amd64.tar.gz\"; tar -xzf caddy.tgz caddy; install -m 0755 caddy /usr/bin/caddy; rm -f caddy.tgz; id -u caddy >/dev/null 2>&1 || useradd --system --home /var/lib/caddy --shell /usr/sbin/nologin caddy; mkdir -p /etc/caddy /var/lib/caddy; chown caddy:caddy /etc/caddy /var/lib/caddy; cp /tmp/caddy-fallback.service /lib/systemd/system/caddy.service; fi"
+  pct exec "$CTID" -- env CADDY_VER=2.11.7 bash -ec <<'CTYEOF'
+rm -f /etc/apt/sources.list.d/caddy-stable.list /etc/apt/sources.list.d/caddy-testing.list
+apt-get update
+if apt-cache show caddy 2>/dev/null | grep -q '^Package: caddy'; then
+  apt-get install -y caddy
+else
+  case "$(uname -m)" in
+    x86_64) CADDY_ARCH=amd64 ;;
+    aarch64|arm64) CADDY_ARCH=arm64 ;;
+    *) echo "Nicht unterstuetzte Architektur: $(uname -m)"; exit 1 ;;
+  esac
+  CADDY_ASSET="caddy_${CADDY_VER}_linux_${CADDY_ARCH}.tar.gz"
+  echo "Caddy nicht in Distro-Quellen – Fallback GitHub-Release v${CADDY_VER} (${CADDY_ASSET}, SHA-256-geprueft)"
+  cd /tmp || exit 1
+  curl -fsSL -o "$CADDY_ASSET" "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VER}/${CADDY_ASSET}"
+  curl -fsSL -o caddy_checksums.txt "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VER}/caddy_${CADDY_VER}_checksums.txt"
+  grep -F -- "$CADDY_ASSET" caddy_checksums.txt > caddy_verify.txt
+  sha256sum -c caddy_verify.txt
+  tar -xzf "$CADDY_ASSET" caddy
+  install -m 0755 caddy /usr/bin/caddy
+  rm -f "$CADDY_ASSET" caddy_checksums.txt caddy_verify.txt caddy
+  id -u caddy >/dev/null 2>&1 || useradd --system --home /var/lib/caddy --shell /usr/sbin/nologin caddy
+  mkdir -p /etc/caddy /var/lib/caddy
+  chown caddy:caddy /etc/caddy /var/lib/caddy
+  cp /tmp/caddy-fallback.service /lib/systemd/system/caddy.service
+fi
+CTYEOF
   pct exec "$CTID" -- bash -ec "cp -n /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak 2>/dev/null || true"
   pct push "$CTID" "$caddy_gen" /etc/caddy/Caddyfile
   rm -f "$caddy_tmp" "$caddy_gen"
@@ -241,36 +326,67 @@ setup_services(){
   # Fehler 35), on-demand wäre DHCP-fragil. Regenerieren nur bei IP-Wechsel.
   # Caddy läuft als User caddy (Debian-Unit) – Key/Cert müssen ihm gehören,
   # sonst startet der Service nicht (nur validate läuft als root und passiert).
-  pct exec "$CTID" -- bash -ec "apt-get install -y openssl; id -u caddy >/dev/null 2>&1 || useradd --system --home /var/lib/caddy --shell /usr/sbin/nologin caddy; if ! openssl x509 -in /etc/caddy/motorrad.crt -noout -text 2>/dev/null | grep -Eq 'IP Address:${IP}([^0-9.]|\$)'; then openssl req -x509 -nodes -days 3650 -newkey rsa:2048 -keyout /etc/caddy/motorrad.key -out /etc/caddy/motorrad.crt -subj '/CN=motorrad-routenplaner' -addext 'subjectAltName=IP:${IP},IP:127.0.0.1,DNS:motorrad-routenplaner' && echo 'TLS-Zertifikat (10J, SANs ${IP}/127.0.0.1) erzeugt'; else echo 'TLS-Zertifikat passt zur IP ${IP}'; fi; chown caddy:caddy /etc/caddy/motorrad.key /etc/caddy/motorrad.crt && chmod 600 /etc/caddy/motorrad.key && chmod 644 /etc/caddy/motorrad.crt"
-  pct exec "$CTID" -- bash -ec "(command -v ufw >/dev/null && ufw allow 80,${HTTPS_PORT},${APP_PORT}/tcp || true); (iptables -C INPUT -p tcp --dport ${APP_PORT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${APP_PORT} -j ACCEPT 2>/dev/null || true)"
+  pct exec "$CTID" -- env CT_IP="$IP" bash -ec <<'CERTEOF'
+apt-get install -y openssl
+id -u caddy >/dev/null 2>&1 || useradd --system --home /var/lib/caddy --shell /usr/sbin/nologin caddy
+if ! openssl x509 -in /etc/caddy/motorrad.crt -noout -text 2>/dev/null | grep -Eq "IP Address:${CT_IP}([^0-9.]|$)"; then
+  openssl req -x509 -nodes -days 3650 -newkey rsa:2048 -keyout /etc/caddy/motorrad.key -out /etc/caddy/motorrad.crt -subj '/CN=motorrad-routenplaner' -addext "subjectAltName=IP:${CT_IP},IP:127.0.0.1,DNS:motorrad-routenplaner"
+  echo "TLS-Zertifikat (10J, SANs ${CT_IP}/127.0.0.1) erzeugt"
+else
+  echo "TLS-Zertifikat passt zur IP ${CT_IP}"
+fi
+chown caddy:caddy /etc/caddy/motorrad.key /etc/caddy/motorrad.crt
+chmod 600 /etc/caddy/motorrad.key
+chmod 644 /etc/caddy/motorrad.crt
+CERTEOF
+  pct exec "$CTID" -- env APP_PORT="$APP_PORT" HTTPS_PORT="$HTTPS_PORT" bash -ec <<'FWEOF'
+if command -v ufw >/dev/null && ! ufw allow "80,${HTTPS_PORT},${APP_PORT}/tcp"; then
+  echo "ufw-Regel fehlgeschlagen – Firewall bleibt unveraendert (Warnung, kein Abbruch)."
+fi
+if ! iptables -C INPUT -p tcp --dport "${APP_PORT}" -j ACCEPT 2>/dev/null; then
+  iptables -I INPUT -p tcp --dport "${APP_PORT}" -j ACCEPT 2>/dev/null || echo "iptables-Regel fehlgeschlagen (Warnung, kein Abbruch)."
+fi
+FWEOF
   # Restart statt Reload: nach Paketwechsel (z.B. 2.11->2.6) spricht das neue
   # caddy-Binary ggf. gegen die Admin-API des alten Prozesses – Restart umgeht
   # das robust, danach Poll auf active statt festem sleep.
-  pct exec "$CTID" -- bash -ec "systemctl daemon-reload && systemctl enable --now motorrad-routenplaner && systemctl enable caddy && caddy validate --config /etc/caddy/Caddyfile && systemctl restart caddy && for _ in \$(seq 1 12); do systemctl is-active --quiet caddy && systemctl is-active --quiet motorrad-routenplaner && break; sleep 5; done && systemctl is-active caddy && systemctl is-active motorrad-routenplaner"
+  pct exec "$CTID" -- bash -ec <<'SVCEOF'
+systemctl daemon-reload
+systemctl enable --now motorrad-routenplaner
+systemctl enable caddy
+caddy validate --config /etc/caddy/Caddyfile
+systemctl restart caddy
+SVCEOF
+  wait_until "Services caddy+motorrad-routenplaner" 60 _services_active || die "Services nach Start nicht 'active' – Diagnose: pct exec $CTID -- systemctl status caddy motorrad-routenplaner"
   msg_ok "Services laufen"
+}
+_health_both_ready(){
+  pct exec "$CTID" -- bash -c "curl -fsS --max-time 10 http://127.0.0.1:${APP_PORT}/api/health | grep -q '\"ok\":true'" >/dev/null 2>&1 || return 1
+  pct exec "$CTID" -- bash -c "curl -fkSs --max-time 10 https://127.0.0.1:${HTTPS_PORT}/api/health | grep -q '\"ok\":true'" >/dev/null 2>&1
 }
 verify_and_print(){
   DIAG_ARMED=1
   # Backend braucht nach Start einige Sekunden (Profile laden), Caddy ggf.
-  # ebenfalls – daher Retry-Loop statt einzelnem Curl (max ~90s).
-  local ok_app=0 ok_caddy=0
-  for _ in $(seq 1 18); do
-    pct exec "$CTID" -- bash -c "curl -fsS --max-time 10 http://127.0.0.1:${APP_PORT}/api/health | grep -q '\"ok\":true'" 2>/dev/null && ok_app=1 || true
-    pct exec "$CTID" -- bash -c "curl -fkSs --max-time 10 https://127.0.0.1:${HTTPS_PORT}/api/health | grep -q '\"ok\":true'" 2>/dev/null && ok_caddy=1 || true
-    if [[ $ok_app -eq 1 && $ok_caddy -eq 1 ]]; then break; fi
-    sleep 5
-  done
-  if [[ $ok_app -ne 1 || $ok_caddy -ne 1 ]]; then
-    msg_err "Verify fehlgeschlagen (app=$ok_app caddy=$ok_caddy)"
+  # ebenfalls – daher Polling statt einzelnem Curl (Timeout zaehlt Schlafzeit, zzgl. Curl-Laufzeiten).
+  if ! wait_until "Health-Checks App+Caddy" 180 _health_both_ready; then
+    msg_err "Verify fehlgeschlagen (App- und/oder Caddy-Health nicht ok)"
     dump_diagnostics
     die "Verify fehlgeschlagen – Diagnose oben."
   fi
-  IP="$(ct_ip)"; [[ -n "${IP:-}" ]] || { dump_diagnostics; die "Keine CT-IP gefunden (DHCP?). Logs: pct exec $CTID -- ip a"; }
+  IP="$(ct_ip || true)"; [[ -n "${IP:-}" ]] || { dump_diagnostics; die "Keine CT-IP gefunden (DHCP?). Logs: pct exec $CTID -- ip a"; }
+  # Externer Bind-Check: App muss ueber die CT-IP (eth0) erreichbar sein, nicht nur via Loopback.
+  if ! pct exec "$CTID" -- bash -c "curl -fsS --max-time 10 http://$IP:${APP_PORT}/api/health" >/dev/null 2>&1; then
+    dump_diagnostics
+    die "App nicht ueber CT-IP $IP:$APP_PORT erreichbar – Bind nicht auf 0.0.0.0? (Upstream-Listen-Host geprueft, siehe Build-Log)"
+  fi
   msg_ok "Motorrad-Routenplaner läuft in CT $CTID ($IP)"
   echo "  Desktop: http://$IP:${APP_PORT}"
   echo "  Handy (GPS): https://$IP:${HTTPS_PORT}/  (Zertifikatswarnung bestätigen, dann GPS aktiv)"
+  echo "  Update: dieses Script erneut ausfuehren (App-Ref $APP_REF, idempotent)"
+  echo "  Zertifikat-Import (Handy): pct exec $CTID -- cat /etc/caddy/motorrad.crt"
+  echo "  Deinstall: pct stop $CTID && pct destroy $CTID"
+  echo "  Hinweis: keine Authentifizierung – nur im vertrauten LAN betreiben; Direktport $APP_PORT umgeht HTTPS."
 }
-ensure_template
 ensure_storage
 create_or_reuse_ct
 setup_app_in_ct

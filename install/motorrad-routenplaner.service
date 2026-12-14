@@ -4,10 +4,16 @@ After=network-online.target
 Wants=network-online.target
 [Service]
 Type=simple
+User=motorrad
+Group=motorrad
 WorkingDirectory=/opt/motorrad-routenplaner/backend
 EnvironmentFile=/opt/motorrad-routenplaner/backend/.env
 ExecStart=/usr/bin/node /opt/motorrad-routenplaner/backend/dist/index.js
 Restart=always
 RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
 [Install]
 WantedBy=multi-user.target
