@@ -213,13 +213,19 @@ create_or_reuse_ct(){
     pct create "$CTID" "${TEMPLATE_STORE}:vztmpl/${TEMPLATE}" \
       --hostname "$CT_HOSTNAME" --cores "$CORES" --memory "$MEMORY_MB" \
       --rootfs "${STORAGE}:${DISK_GB}" --net0 "name=eth0,bridge=${BRIDGE},ip=dhcp" \
-      --unprivileged 1 --onboot 1 --start 1
+      --unprivileged 1 --onboot 1
     msg_ok "CT $CTID erstellt ($CT_HOSTNAME, ${CORES}vCPU/${MEMORY_MB}MB/${DISK_GB}GB)"
   fi
   if pct status "$CTID" 2>/dev/null | grep -q "status: running"; then
     log "CT $CTID laeuft bereits"
   else
-    pct start "$CTID" || die "CT $CTID liess sich nicht starten – 'pct status $CTID' und 'pct config $CTID' pruefen."
+    if ! pct start "$CTID"; then
+      msg_err "CT $CTID liess sich nicht starten – Host-Diagnose (bounded, fuer Support/Forum mitposten):"
+      log "--- pct config $CTID ---"; pct config "$CTID" 2>&1 | head -n 40 || true
+      log "--- journalctl -u pve-guests ---"; journalctl -u pve-guests -n 40 --no-pager 2>/dev/null | tail -n 40 || true
+      log "--- dmesg (apparmor/lxc/audit) ---"; dmesg 2>/dev/null | grep -iE 'apparmor|lxc|audit' | tail -n 20 || true
+      die "CT $CTID liess sich nicht starten (siehe Host-Diagnose oben – haeufig cgroup/AppArmor/keyctl des Host-Kernels, v.a. auf ARM). Re-Run nach Host-Fix uebernimmt dieselbe CT."
+    fi
   fi
   IP="$(wait_for_ip)"
   log "CT-IP=$IP"
