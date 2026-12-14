@@ -351,7 +351,7 @@ setup_services(){
   rm -f "$fb_tmp"
   # Caddy-Installation: Cloudsmith liefert 402 (Heartbleed der Paketquelle ist tot),
   # daher Distro-Paket bevorzugen, GitHub-Release als Fallback.
-  pct exec "$CTID" -- env CADDY_VER=2.11.7 bash -ec <<'CTYEOF'
+  pct exec "$CTID" -- env CADDY_VER=2.11.7 bash -es <<'CTYEOF'
 rm -f /etc/apt/sources.list.d/caddy-stable.list /etc/apt/sources.list.d/caddy-testing.list
 apt-get update
 if apt-cache show caddy 2>/dev/null | grep -q '^Package: caddy'; then
@@ -386,7 +386,7 @@ CTYEOF
   # Fehler 35), on-demand wäre DHCP-fragil. Regenerieren nur bei IP-Wechsel.
   # Caddy läuft als User caddy (Debian-Unit) – Key/Cert müssen ihm gehören,
   # sonst startet der Service nicht (nur validate läuft als root und passiert).
-  pct exec "$CTID" -- env CT_IP="$IP" bash -ec <<'CERTEOF'
+  pct exec "$CTID" -- env CT_IP="$IP" bash -es <<'CERTEOF'
 apt-get install -y openssl
 id -u caddy >/dev/null 2>&1 || useradd --system --home /var/lib/caddy --shell /usr/sbin/nologin caddy
 if ! openssl x509 -in /etc/caddy/motorrad.crt -noout -text 2>/dev/null | grep -Eq "IP Address:${CT_IP}([^0-9.]|$)"; then
@@ -399,7 +399,7 @@ chown caddy:caddy /etc/caddy/motorrad.key /etc/caddy/motorrad.crt
 chmod 600 /etc/caddy/motorrad.key
 chmod 644 /etc/caddy/motorrad.crt
 CERTEOF
-  pct exec "$CTID" -- env APP_PORT="$APP_PORT" HTTPS_PORT="$HTTPS_PORT" bash -ec <<'FWEOF'
+  pct exec "$CTID" -- env APP_PORT="$APP_PORT" HTTPS_PORT="$HTTPS_PORT" bash -es <<'FWEOF'
 if command -v ufw >/dev/null && ! ufw allow "80,${HTTPS_PORT},${APP_PORT}/tcp"; then
   echo "ufw-Regel fehlgeschlagen – Firewall bleibt unveraendert (Warnung, kein Abbruch)."
 fi
@@ -410,7 +410,7 @@ FWEOF
   # Restart statt Reload: nach Paketwechsel (z.B. 2.11->2.6) spricht das neue
   # caddy-Binary ggf. gegen die Admin-API des alten Prozesses – Restart umgeht
   # das robust, danach Poll auf active statt festem sleep.
-  pct exec "$CTID" -- bash -ec <<'SVCEOF'
+  pct exec "$CTID" -- bash -es <<'SVCEOF'
 systemctl daemon-reload
 systemctl enable --now motorrad-routenplaner
 systemctl enable caddy
