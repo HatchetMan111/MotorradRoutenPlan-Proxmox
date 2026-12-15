@@ -189,6 +189,35 @@ Statusleiste **unter der Karte**. Mittig – dynamisch über die volle Breite �
 das **Höhenprofil** der Route inklusive der **Wegpunkt-Markierungen** (A, B, C …). Die
 Höhendaten stammen aus der BRouter-Antwort.
 
+## Unterwegs navigieren (GPX-Import in eine Navi-App)
+
+Die App selbst **navigiert nicht live**: Der Button **📍 Aktueller Standort als Start**
+holt einmalig die GPS-Position als Startpunkt (`getCurrentPosition`) — es gibt kein
+Live-Tracking, keinen Folgemodus/Pfeil und keine Turn-by-Turn-Ansage während der Fahrt
+(und dafür braucht es ohnehin die HTTPS-Handyadresse, s. u. bei
+[Proxmox-LXC](#proxmox-lxc-einzeiler)).
+
+Zum Fahren die geplante Route als **GPX exportieren** (Button in der Statusleiste bzw.
+am Ende der Seitenleiste; die Datei enthält Track und Wegpunkte), aufs Handy übertragen
+und in einer Navi-App entlangfahren:
+
+- **OsmAnd (Android/iOS) – Empfehlung, gratis testbar:** GPX-Datei z. B. über den
+  Dateimanager mit „Öffnen mit OsmAnd" importieren (oder in der App unter *Meine
+  Orte → Tracks*), Track öffnen und über *Menü → Navigation → Track folgen
+  (Follow track)* der Linie mit Sprachführung folgen. Offline-Karten inklusive; die
+  Gratisversion hat ein Limit für Karten-Downloads (für die eigene Region i. d. R.
+  genug, sonst OsmAnd+).
+- **Kurviger (Android/iOS) – für kurvige Motorradtouren, bezahlt:** GPX in App/Web
+  importieren und der Route per Turn-by-Turn-Sprachführung folgen; Navigation und
+  Offline-Karten stecken im Tourer-Abo (Kurviger Premium).
+- **Organic Maps (Android/iOS) – kostenlos und schlicht:** GPX/KML-Tracks importieren
+  und anzeigen, komplett offline. Wer strikt einer vorgegebenen GPX-Linie folgen
+  will, ist mit OsmAnd oder Kurviger besser bedient.
+- **Garmin & Co.:** GPX wie gewohnt per USB/Garmin Express aufs Gerät übertragen.
+
+Google Maps scheidet aus: Eine GPX-Datei lässt sich dort nicht als Navigationsroute
+mit Abbiegehinweisen übernehmen.
+
 ## Seitenleiste in der Breite ziehen
 
 Zwischen Seitenleiste und Karte liegt ein **Ziehbalken**: die Breite der Seitenleiste
@@ -235,7 +264,7 @@ Mit Optionen: `CTID=150 CONTACT_EMAIL=du@echte-mail.de bash -c "$(wget -qLO - ht
 Erstellt LXC `motorrad-routenplaner` (nächste freie ID, Debian 12, 2vCPU/2GB/12GB, onboot=1, DHCP), baut die App, startet systemd + Caddy. Weitere Variablen: `CT_HOSTNAME` (Default `motorrad-routenplaner`), `DISK_GB` (Default 12), `HTTPS_PORT` (Default 443), `APP_PORT` (Default 8080), `STORAGE`/`TEMPLATE_STORE` (mit Auto-Detect + Override-Hinweis).
 
 - Desktop: `http://[LXC-IP]:8080`
-- Handy im gleichen WLAN (mit GPS): `https://[LXC-IP]/` — beim ersten Mal Zertifikatswarnung bestätigen (selbst-signiert, danach ist `navigator.geolocation` freigegeben). Notlösung: `chrome://flags#unsafely-treat-insecure-origins-as-secure`.
+- Handy im gleichen WLAN (mit GPS): `https://[LXC-IP]/` — beim ersten Mal Zertifikatswarnung bestätigen (selbst-signiert, danach ist `navigator.geolocation` freigegeben). Notlösung: `chrome://flags#unsafely-treat-insecure-origins-as-secure`. GPS setzt hier nur einmalig den Startpunkt — keine Live-Navigation während der Fahrt; dafür die Route als GPX in eine Navi-App übernehmen, s. [Unterwegs navigieren](#unterwegs-navigieren-gpx-import-in-eine-navi-app).
   - Zertifikat: liegt im CT unter `/etc/caddy/motorrad.crt` (10 Jahre gültig, SANs für CT-IP + 127.0.0.1), kann am Handy als vertrauenswürdig importiert werden (`pct exec <CTID> -- cat /etc/caddy/motorrad.crt`) — danach keine Warnung mehr. Bei IP-Wechsel Script erneut laufen lassen (regeneriert automatisch).
   - Hinweis-Flag: der Einzeiler sichert eine vorhandene `/etc/caddy/Caddyfile` vorher per `cp -n` nach `Caddyfile.bak`.
   - Echte Domain/Let's Encrypt: Caddy-Site auf `tls meinedomain.de` umstellen (statt `tls internal`), Ports 80/443 öffentlich erreichbar machen und DNS auf den Host zeigen lassen — dann stellt Caddy automatisch ein gültiges Zertifikat aus.
